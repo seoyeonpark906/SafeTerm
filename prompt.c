@@ -554,7 +554,7 @@ prompt_layout(struct prompt *pr, u_int ax, u_int aw, struct prompt_layout *pl,
 	if (pl->content_width > aw)
 		pl->content_width = aw;
 
-	if (sy != NULL) {
+	if (sy != NULL && !prompt_full_width(pr)) {
 		switch (sy->align) {
 		case STYLE_ALIGN_CENTRE:
 		case STYLE_ALIGN_ABSOLUTE_CENTRE:
@@ -632,6 +632,13 @@ prompt_set_cursor(struct prompt *pr, struct screen *s)
 	}
 }
 
+/* Whether to use the entire status line for the prompt. */
+int
+prompt_full_width(struct prompt *pr)
+{
+	return (!!(pr->flags & PROMPT_FULLWIDTH));
+}
+
 /* Draw prompt. */
 void
 prompt_draw(struct prompt *pr, struct prompt_draw_data *pd)
@@ -657,7 +664,8 @@ prompt_draw(struct prompt *pr, struct prompt_draw_data *pd)
 
 	pcursor = utf8_strwidth(pr->buffer, pr->index);
 
-	if (pr->buffer[pr->index].size == 0 && pl.cursor_x - ax < aw) {
+	if (!prompt_full_width(pr) && pr->buffer[pr->index].size == 0 &&
+	    pl.cursor_x - ax < aw) {
 		screen_write_cursormove(ctx, pl.cursor_x, py, 0);
 		prompt_draw_space(ctx, &gc);
 	}
@@ -665,8 +673,9 @@ prompt_draw(struct prompt *pr, struct prompt_draw_data *pd)
 	if (pl.content_width != 0) {
 		screen_write_cursormove(ctx, pl.content_x, py, 0);
 		if (pl.label_width != 0)
-			format_draw(ctx, &gc, pl.label_width, expanded, NULL,
-			    0);
+			format_draw(ctx, &gc,
+			    prompt_full_width(pr) ? aw : pl.label_width, expanded,
+			    NULL, 0);
 
 		screen_write_cursormove(ctx, pl.input_x, py, 0);
 		width = 0;

@@ -540,7 +540,7 @@ status_message_escape(const char *s)
 
 /* Set a status line message. */
 void
-status_message_set(struct client *c, int delay, int ignore_styles,
+status_message_set(struct client *c, int delay, int flags,
     int ignore_keys, int no_freeze, const char *fmt, ...)
 {
 	struct timeval	 tv;
@@ -583,7 +583,7 @@ status_message_set(struct client *c, int delay, int ignore_styles,
 
 	if (delay != 0)
 		c->message_ignore_keys = ignore_keys;
-	c->message_ignore_styles = ignore_styles;
+	c->message_flags = flags;
 
 	if (!no_freeze)
 		c->tty.flags |= TTY_FREEZE;
@@ -600,6 +600,7 @@ status_message_clear(struct client *c)
 
 	free(c->message_string);
 	c->message_string = NULL;
+	c->message_flags = 0;
 
 	if (c->prompt == NULL)
 		c->tty.flags &= ~(TTY_NOCURSOR|TTY_FREEZE);
@@ -618,6 +619,13 @@ status_message_area(struct client *c, u_int *area_x, u_int *area_w)
 	struct session		*s = c->session;
 	struct style		*sy;
 	u_int			 w;
+
+	if ((c->message_flags & STATUS_MESSAGE_FULLWIDTH) ||
+	    (c->prompt != NULL && prompt_full_width(c->prompt))) {
+		*area_x = 0;
+		*area_w = c->tty.sx;
+		return;
+	}
 
 	/* Get width from message-style's width directive. */
 	sy = options_string_to_style(s->options, "message-style", NULL);
@@ -698,7 +706,7 @@ status_message_redraw(struct client *c)
 	 * the message content, escape # characters so format_draw treats them
 	 * as literal text.
 	 */
-	if (c->message_ignore_styles) {
+	if (c->message_flags & STATUS_MESSAGE_IGNORE_STYLES) {
 		msg = status_message_escape(c->message_string);
 		format_add(ft, "message", "%s", msg);
 		free(msg);

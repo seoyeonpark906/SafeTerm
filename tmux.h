@@ -2328,6 +2328,7 @@ typedef void (*prompt_free_cb)(void *);
 #define PROMPT_ISPANE 0x400
 #define PROMPT_ISMODE 0x800
 #define PROMPT_EDITARROWS 0x1000
+#define PROMPT_FULLWIDTH 0x2000
 
 /* Prompt create data. */
 struct prompt_create_data {
@@ -2503,7 +2504,7 @@ struct client {
 	time_t			 paste_time;
 
 	int			 message_ignore_keys;
-	int			 message_ignore_styles;
+	int			 message_flags;
 	char			*message_string;
 	struct event		 message_timer;
 
@@ -2781,6 +2782,10 @@ extern u_int cfg_nfiles;
 extern int cfg_quiet;
 void	start_cfg(void);
 void	cfg_client_lost(struct client *);
+
+/* cmd-safeterm-check.c */
+void	safeterm_client_lost(struct client *);
+void	safeterm_options_changed(void);
 int	load_cfg(const char *, struct client *, struct cmdq_item *,
             struct cmd_find_state *, int, struct cmdq_item **);
 int	load_cfg_from_buffer(const void *, size_t, const char *,
@@ -3553,6 +3558,8 @@ struct style_range *status_get_range(struct client *, u_int, u_int);
 void	 status_init(struct client *);
 void	 status_free(struct client *);
 int	 status_redraw(struct client *);
+#define STATUS_MESSAGE_IGNORE_STYLES 0x1
+#define STATUS_MESSAGE_FULLWIDTH 0x2
 void printflike(6, 7) status_message_set(struct client *, int, int, int, int,
 	     const char *, ...);
 void	 status_message_clear(struct client *);
@@ -3570,6 +3577,7 @@ void	 status_prompt_update(struct client *, const char *, const char *);
 /* prompt.c */
 void	 prompt_set_options(struct prompt_create_data *, struct session *);
 struct prompt *prompt_create(const struct prompt_create_data *);
+int	 prompt_full_width(struct prompt *);
 void	 prompt_free(struct prompt *);
 void	 prompt_incremental_start(struct prompt *);
 void	 prompt_set_cursor(struct prompt *, struct screen *);

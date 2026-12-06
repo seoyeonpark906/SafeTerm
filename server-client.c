@@ -422,6 +422,7 @@ server_client_lost(struct client *c)
 	cfg_client_lost(c);
 	c->flags |= CLIENT_DEAD;
 
+	safeterm_client_lost(c);
 	status_prompt_clear(c);
 	status_message_clear(c);
 
