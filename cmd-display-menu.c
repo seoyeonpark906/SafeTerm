@@ -469,6 +469,8 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 	if (args_has(args, 'C')) {
 		if (w->modal != NULL)
 			server_kill_pane(w->modal);
+		else
+			menu_close_dialog(w);
 		return (CMD_RETURN_NORMAL);
 	}
 	if (tc->flags & CLIENT_CONTROL)

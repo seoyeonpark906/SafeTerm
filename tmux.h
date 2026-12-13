@@ -4387,6 +4387,10 @@ int		 menu_display(struct menu *, int, int, struct cmdq_item *,
 		    u_int, u_int, struct client *, enum box_lines, const char *,
 		    const char *, const char *, struct cmd_find_state *,
 		    menu_choice_cb, void *);
+typedef int (*menu_dialog_key_cb)(struct client *, key_code, void *);
+struct screen	*menu_dialog(struct window *, u_int, u_int,
+                     menu_dialog_key_cb, void (*)(void *), void *);
+void             menu_close_dialog(struct window *);
 void		 menu_close(struct window *);
 void		 menu_destroy(struct window *);
 void		 menu_update(struct menu_data *);

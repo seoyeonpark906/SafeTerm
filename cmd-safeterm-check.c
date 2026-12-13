@@ -37,10 +37,13 @@ struct safeterm_request {
 	struct cmdq_item	*item;
 	struct client		*requester;
 	struct client		*approver;
+	struct window		*window;
 	u_int			 pane_id;
 	pid_t			 pane_pid;
 	int			 too_long;
 	int			 approved;
+	int			 pasting;
+	int			 status_prompt;
 	struct event		 timeout;
 	TAILQ_ENTRY(safeterm_request) entry;
 };
@@ -58,16 +61,16 @@ enum safeterm_risk {
 struct safeterm_result {
 	enum safeterm_risk	 risk;
 	const char		*reason;
+	const char		*impact;
 };
 
 static const struct {
 	const char	*label;
-	const char	*style;
+	int		 colour;
+	const char	*question;
 } safeterm_display[] = {
-	[SAFETERM_LOW] = { "LOW", "none,fg=black,bg=yellow,fill=yellow" },
-	[SAFETERM_MEDIUM] = { "MEDIUM",
-	    "none,fg=black,bg=colour208,fill=colour208" },
-	[SAFETERM_HIGH] = { "HIGH", "none,fg=white,bg=red,fill=red,bold" }
+	[SAFETERM_MEDIUM] = { "MEDIUM", 208, "Execute this command?" },
+	[SAFETERM_HIGH] = { "HIGH", 196, "CAUTION! Execute this command anyway?" }
 };
 
 /* Temporary analyzer. Only the listed harmless test inputs have warnings. */
@@ -78,23 +81,31 @@ safeterm_analyze(const char *line, size_t len)
 		const char		*line;
 		struct safeterm_result	 result;
 	} cases[] = {
-		{ "echo SAFETERM_TEST_SAFE", { SAFETERM_SAFE, NULL } },
-		{ "echo SAFETERM_TEST_LOW", { SAFETERM_LOW, "test caution" } },
+		{ "echo SAFETERM_TEST_SAFE", { SAFETERM_SAFE, NULL, NULL } },
+		{ "echo SAFETERM_TEST_LOW", { SAFETERM_LOW, "test caution", NULL } },
 		{ "echo SAFETERM_TEST_MEDIUM",
-		    { SAFETERM_MEDIUM, "test input requires approval" } },
+		    { SAFETERM_MEDIUM, "Test only: simulated file change.",
+		      "Example: edits could be overwritten." } },
 		{ "echo SAFETERM_TEST_HIGH",
-		    { SAFETERM_HIGH, "high-impact test input" } },
+		    { SAFETERM_HIGH, "Test only: simulated bulk deletion.",
+		      "Example: files could be lost." } },
 		{ "echo SAFETERM_TEST_RISK",
-		    { SAFETERM_MEDIUM, "test input requires approval" } }
+		    { SAFETERM_MEDIUM, "Test only: simulated file change.",
+		      "Example: edits could be overwritten." } }
 	};
+	size_t	n;
 	u_int	i;
 
 	for (i = 0; i < nitems(cases); i++) {
-		if (len == strlen(cases[i].line) &&
-		    memcmp(line, cases[i].line, len) == 0)
+		n = strlen(cases[i].line);
+
+		/* Allow extra sample text to exercise wrapping in the dialog. */
+		if (len >= n && memcmp(line, cases[i].line, n) == 0 &&
+		    (len == n || (cases[i].result.risk >= SAFETERM_MEDIUM &&
+		    line[n] == ' ')))
 			return (cases[i].result);
 	}
-	return ((struct safeterm_result){ SAFETERM_SAFE, NULL });
+	return ((struct safeterm_result){ SAFETERM_SAFE, NULL, NULL });
 }
 
 static struct window_pane *
@@ -127,22 +138,56 @@ safeterm_complete(struct safeterm_request *request, const char *error)
 	free(request);
 }
 
-static enum prompt_result
-safeterm_prompt_callback(struct client *c, void *data, const char *s,
-    __unused enum prompt_key_result key)
+/* A client panning over a larger window may see only part of the dialog. */
+static int
+safeterm_window_fits(struct client *c, struct window *w)
+{
+	return (w->sx + status_side_size(c) <= c->tty.sx &&
+	    w->sy + status_line_size(c) <= c->tty.sy);
+}
+
+/* Only the original client may approve, and only for the original pane. */
+static int
+safeterm_dialog_key(struct client *c, key_code key, void *data)
 {
 	struct safeterm_request	*request = data;
 	struct window_pane	*wp = safeterm_target(request);
 
-	if (s != NULL && strcasecmp(s, "y") == 0 && wp != NULL &&
-	    safeterm_can_prompt(c, wp) &&
-	    options_get_number(wp->options, "safe-term"))
-		request->approved = 1;
-	return (PROMPT_CLOSE);
+	if (c != request->approver)
+		return (0);
+	key &= ~KEYC_MASK_FLAGS;
+	if (KEYC_IS_PASTE(key)) {
+		request->pasting = (key == KEYC_PASTE_START);
+		return (0);
+	}
+	if (request->pasting)
+		return (0);
+	switch (key) {
+	case 'y':
+	case 'Y':
+		if (wp != NULL && wp->window == request->window &&
+		    safeterm_can_prompt(c, wp) && c->prompt == NULL &&
+		    safeterm_window_fits(c, wp->window) && wp->window->modal == NULL &&
+		    options_get_number(wp->options, "safe-term"))
+			request->approved = 1;
+		return (1);
+	case 'n':
+	case 'N':
+	case '\r':
+	case '\n':
+	case KEYC_KP_ENTER:
+	case '\033':
+	case '['|KEYC_CTRL:
+	case 'c'|KEYC_CTRL:
+	case 3:
+		return (1);
+	}
+	return (0);
 }
 
+/* Both UI paths complete only when their owner releases the request. */
 static void
-safeterm_prompt_free(void *data)
+safeterm_approval_free(void *data)
 {
 	struct safeterm_request	*request = data;
 
@@ -151,12 +196,172 @@ safeterm_prompt_free(void *data)
 	safeterm_complete(request, request->approved ? NULL : "cancelled");
 }
 
+/* Measure and draw the same wrapped cells. Never parse input as a format. */
+static u_int
+safeterm_text(struct screen_write_ctx *ctx, u_int width, u_int y,
+    u_int indent, const char *text, size_t len)
+{
+	struct utf8_data	*chars, *ch;
+	struct grid_cell	 gc = grid_default_cell;
+	char			*safe;
+	u_int			 x = indent;
+
+	utf8_stravisx(&safe, text, len, VIS_TAB|VIS_NL|VIS_NOSLASH);
+	chars = utf8_fromcstr(safe);
+	free(safe);
+	for (ch = chars; ch->size != 0; ch++) {
+		if (x + ch->width > width) {
+			x = 0;
+			y++;
+		}
+		if (ctx != NULL) {
+			if (ch == chars || x == 0)
+				screen_write_cursormove(ctx, 3 + x, y, 0);
+			utf8_copy(&gc.data, ch);
+			screen_write_cell(ctx, &gc);
+		}
+		x += ch->width;
+	}
+	free(chars);
+	return (y + 1);
+}
+
+static int
+safeterm_dialog(struct safeterm_request *request, const char *line, size_t len,
+    const struct safeterm_result *result)
+{
+	struct window		*w = request->window;
+	struct screen		*s;
+	struct screen_write_ctx	 ctx;
+	struct grid_cell	 accent = grid_default_cell, label = grid_default_cell;
+	struct grid_cell	 button;
+	const char		*labels[] = { "Command", "Reason", "Potential impact" };
+	const char		*fields[] = { line, result->reason, result->impact };
+	size_t			 lengths[] = { len, strlen(result->reason),
+				     strlen(result->impact) };
+	enum safeterm_risk	 risk = result->risk;
+	u_int			 sx = w->sx < 76 ? w->sx : 76, sy, y, i;
+	u_int			 indent[] = { 0, 0, 0 };
+	int			 compact, inline_question;
+
+	if (sx < 44 || !safeterm_window_fits(request->approver, w))
+		return (0);
+	/* Refuse approval if any part of the command would be hidden. */
+	sy = 13;
+	for (i = 0; i < nitems(fields); i++)
+		sy = safeterm_text(NULL, sx - 6, sy, 0, fields[i], lengths[i]);
+
+	/* Short terminals: keep all fields, but share rows with their labels. */
+	compact = (sy > w->sy);
+	inline_question = (compact && sx >= 62);
+	if (compact) {
+		sy = inline_question ? 5 : 6;
+		for (i = 0; i < nitems(fields); i++) {
+			indent[i] = strlen(labels[i]) + 2;
+			sy = safeterm_text(NULL, sx - 6, sy, indent[i],
+			    fields[i], lengths[i]);
+		}
+	}
+	s = menu_dialog(w, sx, sy, safeterm_dialog_key, safeterm_approval_free,
+	    request);
+	if (s == NULL)
+		return (0);
+
+	s->mode |= MODE_BRACKETPASTE;
+	accent.fg = COLOUR_FLAG_256 | safeterm_display[risk].colour;
+	accent.attr |= GRID_ATTR_BRIGHT;
+	label.attr |= GRID_ATTR_BRIGHT;
+	button = accent;
+	button.bg = accent.fg;
+	button.fg = 0;
+
+	screen_write_start(&ctx, s);
+	screen_write_box(&ctx, sx, sy, BOX_LINES_SINGLE, &accent,
+	    " SafeTerm Security Warning ");
+	screen_write_cursormove(&ctx, 3, 1, 0);
+	screen_write_puts(&ctx, &accent, "[!] %s RISK",
+	    safeterm_display[risk].label);
+	y = compact ? 2 : 3;
+	for (i = 0; i < nitems(fields); i++) {
+		screen_write_cursormove(&ctx, 3, y, 0);
+		screen_write_puts(&ctx, &label, "%s%s", labels[i],
+		    compact ? ":" : "");
+		if (!compact)
+			y++;
+		y = safeterm_text(&ctx, sx - 6, y, indent[i], fields[i],
+		    lengths[i]);
+	}
+	if (inline_question)
+		screen_write_cursormove(&ctx, 23, 1, 0);
+	else
+		screen_write_cursormove(&ctx, 3, sy - (compact ? 4 : 6), 0);
+	screen_write_puts(&ctx, risk == SAFETERM_HIGH ? &accent : &label,
+	    "%s", safeterm_display[risk].question);
+	screen_write_cursormove(&ctx, (sx - 31) / 2, sy - (compact ? 3 : 4), 0);
+	screen_write_puts(&ctx, &label, "[ Cancel (N) ]    ");
+	screen_write_puts(&ctx, &button, " Execute (Y) ");
+	screen_write_cursormove(&ctx, 3, sy - 2, 0);
+	screen_write_puts(&ctx, &grid_default_cell, "Auto-cancel after %d seconds.",
+	    SAFETERM_APPROVAL_TIMEOUT);
+	screen_write_stop(&ctx);
+	return (1);
+}
+
+static enum prompt_result
+safeterm_status_key(struct client *c, void *data, const char *s,
+    __unused enum prompt_key_result key)
+{
+	struct safeterm_request	*request = data;
+	struct window_pane	*wp = safeterm_target(request);
+
+	if (s != NULL && strcasecmp(s, "y") == 0 && c == request->approver &&
+	    wp != NULL && wp->window == request->window &&
+	    safeterm_can_prompt(c, wp) && wp->window->menu == NULL &&
+	    wp->window->modal == NULL &&
+	    options_get_number(wp->options, "safe-term"))
+		request->approved = 1;
+	return (PROMPT_CLOSE);
+}
+
+/* Keep the risk and keys visible first, even on a narrow status line. */
+static int
+safeterm_status(struct safeterm_request *request, enum safeterm_risk risk)
+{
+	struct client	*c = request->approver;
+	int		 colour = safeterm_display[risk].colour;
+	char		*prompt;
+
+	if (request->window->menu != NULL || request->window->modal != NULL ||
+	    c->tty.sx < 12 || c->tty.sy == 0)
+		return (0);
+	xasprintf(&prompt, "#[none,bold,fg=black,bg=colour%d,fill=colour%d]"
+	    "%s%s Y/N%s", colour, colour, c->tty.sx >= 32 ? "SafeTerm " : "",
+	    safeterm_display[risk].label, c->tty.sx >= 48 ?
+	    "  Execute? Auto-cancel in 30s" : "");
+	request->status_prompt = 1;
+	status_prompt_set(c, NULL, prompt, NULL, safeterm_status_key,
+	    safeterm_approval_free, request,
+	    PROMPT_SINGLE|PROMPT_NOFORMAT|PROMPT_NOFREEZE|PROMPT_FULLWIDTH,
+	    PROMPT_TYPE_COMMAND);
+	free(prompt);
+	return (1);
+}
+
+static void
+safeterm_cancel(struct safeterm_request *request)
+{
+	if (request->status_prompt)
+		status_prompt_clear(request->approver);
+	else
+		menu_close_dialog(request->window);
+}
+
 static void
 safeterm_prompt_timeout(__unused int fd, __unused short events, void *data)
 {
 	struct safeterm_request	*request = data;
 
-	status_prompt_clear(request->approver);
+	safeterm_cancel(request);
 }
 
 void
@@ -166,7 +371,7 @@ safeterm_client_lost(struct client *c)
 
 	TAILQ_FOREACH_SAFE(request, &safeterm_pending, entry, next) {
 		if (request->approver == c || request->requester == c)
-			status_prompt_clear(request->approver);
+			safeterm_cancel(request);
 	}
 }
 
@@ -179,7 +384,7 @@ safeterm_options_changed(void)
 	TAILQ_FOREACH_SAFE(request, &safeterm_pending, entry, next) {
 		wp = safeterm_target(request);
 		if (wp == NULL || !options_get_number(wp->options, "safe-term"))
-			status_prompt_clear(request->approver);
+			safeterm_cancel(request);
 	}
 }
 
@@ -195,7 +400,6 @@ safeterm_read(__unused struct client *c, __unused const char *path, int error,
 	enum safeterm_risk	 risk;
 	size_t			 len = EVBUFFER_LENGTH(buffer);
 	struct timeval		 timeout = { SAFETERM_APPROVAL_TIMEOUT, 0 };
-	char			*prompt;
 
 	if (len > SAFETERM_MAX_INPUT)
 		request->too_long = 1;
@@ -260,29 +464,27 @@ safeterm_read(__unused struct client *c, __unused const char *path, int error,
 
 	if (risk == SAFETERM_LOW) {
 		status_message_set(approver, SAFETERM_LOW_DISPLAY_TIME,
-		    STATUS_MESSAGE_FULLWIDTH, 0, 1, "#[%s]SafeTerm [%s]: %s",
-		    safeterm_display[risk].style, safeterm_display[risk].label,
+		    STATUS_MESSAGE_FULLWIDTH, 0, 1,
+		    "#[none,fg=black,bg=yellow,fill=yellow]SafeTerm [LOW]: %s",
 		    result.reason);
 		safeterm_complete(request, NULL);
 		return;
 	}
 
 	request->approver = approver;
+	request->window = wp->window;
 	evtimer_set(&request->timeout, safeterm_prompt_timeout, request);
 	if (evtimer_add(&request->timeout, &timeout) != 0) {
 		safeterm_complete(request, "could not start approval timeout");
 		return;
 	}
+	if (!safeterm_dialog(request, line, len, &result) &&
+	    !safeterm_status(request, risk)) {
+		evtimer_del(&request->timeout);
+		safeterm_complete(request, "cannot display full warning");
+		return;
+	}
 	TAILQ_INSERT_TAIL(&safeterm_pending, request, entry);
-
-	xasprintf(&prompt, "#[%s]SafeTerm [%s] y/n: %s",
-	    safeterm_display[risk].style, safeterm_display[risk].label,
-	    result.reason);
-	status_prompt_set(approver, NULL, prompt, NULL, safeterm_prompt_callback,
-	    safeterm_prompt_free, request,
-	    PROMPT_SINGLE|PROMPT_NOFORMAT|PROMPT_NOFREEZE|PROMPT_FULLWIDTH,
-	    PROMPT_TYPE_COMMAND);
-	free(prompt);
 }
 
 static enum cmd_retval
