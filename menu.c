@@ -48,6 +48,8 @@ struct menu_data {
 	int			 choice;
 
 	menu_choice_cb		 cb;
+	menu_dialog_key_cb	 dialog_key;
+	void		       (*dialog_free)(void *);
 	void			*data;
 };
 
@@ -256,6 +258,9 @@ menu_update(struct menu_data *md)
 	struct menu		*menu = md->menu;
 	struct screen_write_ctx	 ctx;
 
+	/* Dialogs supply their own already rendered screen. */
+	if (md->dialog_key != NULL)
+		return;
 	menu_reapply_styles(md);
 
 	screen_write_start(&ctx, s);
@@ -275,6 +280,8 @@ static void
 menu_free_data(struct menu_data *md)
 {
 	if (md != NULL) {
+		if (md->dialog_free != NULL)
+			md->dialog_free(md->data);
 		if (md->cb != NULL)
 			md->cb(md->menu, UINT_MAX, KEYC_NONE, md->data);
 
@@ -328,19 +335,13 @@ menu_screen(struct menu_data *md)
 u_int
 menu_width(struct menu_data *md)
 {
-	u_int	sx, sy;
-
-	menu_get_size(md->menu, md->border_lines, &sx, &sy);
-	return (sx);
+	return (screen_size_x(&md->s));
 }
 
 u_int
 menu_height(struct menu_data *md)
 {
-	u_int	sx, sy;
-
-	menu_get_size(md->menu, md->border_lines, &sx, &sy);
-	return (sy);
+	return (screen_size_y(&md->s));
 }
 
 u_int
@@ -361,7 +362,7 @@ menu_key(struct client *c, struct menu_data *md, struct key_event *event)
 	struct menu			*menu = md->menu;
 	struct mouse_event		*m = &event->m;
 	u_int				 i;
-	int				 n = menu->count, old = md->choice;
+	int				 n, old = md->choice;
 	int				 move;
 	const char			*name = NULL;
 	const struct menu_item		*item;
@@ -373,6 +374,9 @@ menu_key(struct client *c, struct menu_data *md, struct key_event *event)
 	u_int				 border;
 	menu_choice_cb			 cb;
 
+	if (md->dialog_key != NULL)
+		return (md->dialog_key(c, event->key, md->data));
+	n = menu->count;
 	if (KEYC_IS_MOUSE(event->key)) {
 		/*
 		 * A mouse move with no button held reports as a release, so
@@ -581,6 +585,17 @@ menu_resize(struct menu_data *md, struct window *w)
 
 	if (md == NULL)
 		return;
+	if (md->dialog_key != NULL) {
+		sx = menu_width(md);
+		sy = menu_height(md);
+		if (sx > w->sx || sy > w->sy) {
+			menu_close(w);
+			return;
+		}
+		md->px = (w->sx - sx) / 2;
+		md->py = (w->sy - sy) / 2;
+		return;
+	}
 	nx = md->px;
 	ny = md->py;
 
@@ -599,6 +614,46 @@ menu_resize(struct menu_data *md, struct window *w)
 	}
 	md->px = nx;
 	md->py = ny;
+}
+
+static void
+menu_show(struct menu_data *md)
+{
+	menu_close(md->w);
+	md->w->menu = md;
+
+	redraw_invalidate_scene(md->w);
+	window_update_focus(md->w);
+	server_redraw_window(md->w);
+}
+
+/* A centred, server-rendered dialog uses the normal menu lifecycle. */
+struct screen *
+menu_dialog(struct window *w, u_int sx, u_int sy, menu_dialog_key_cb key,
+    void (*cleanup)(void *), void *data)
+{
+	struct menu_data	*md;
+
+	if (w->menu != NULL || w->modal != NULL || sx > w->sx || sy > w->sy)
+		return (NULL);
+	md = xcalloc(1, sizeof *md);
+	md->w = w;
+	md->choice = -1;
+	md->dialog_key = key;
+	md->dialog_free = cleanup;
+	md->data = data;
+	screen_init(&md->s, sx, sy, 0);
+	md->s.mode &= ~MODE_CURSOR;
+	menu_resize(md, w);
+	menu_show(md);
+	return (&md->s);
+}
+
+void
+menu_close_dialog(struct window *w)
+{
+	if (w->menu != NULL && w->menu->dialog_key != NULL)
+		menu_close(w);
 }
 
 int
@@ -708,11 +763,6 @@ menu_display(struct menu *menu, int flags, int starting_choice,
 		}
 	}
 
-	menu_close(md->w);
-	md->w->menu = md;
-
-	redraw_invalidate_scene(md->w);
-	window_update_focus(md->w);
-	server_redraw_window(md->w);
+	menu_show(md);
 	return (0);
 }
