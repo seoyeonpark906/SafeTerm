@@ -144,6 +144,7 @@ dist_tmux_SOURCES = \
 	cmd-respawn-window.c \
 	cmd-rotate-window.c \
 	cmd-run-shell.c \
+	cmd-safeterm-check.c \
 	cmd-save-buffer.c \
 	cmd-select-layout.c \
 	cmd-select-pane.c \
@@ -218,6 +219,8 @@ dist_tmux_SOURCES = \
 	tmux-protocol.h \
 	tmux.c \
 	tmux-image.h \
+	safeterm-analyzer.c \
+	safeterm-analyzer.h \
 	tmux.h \
 	tty-acs.c \
 	tty-draw.c \
