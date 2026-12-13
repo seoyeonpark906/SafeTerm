@@ -134,7 +134,7 @@ safeterm_prompt_callback(struct client *c, void *data, const char *s,
 	struct safeterm_request	*request = data;
 	struct window_pane	*wp = safeterm_target(request);
 
-	if (s != NULL && strcmp(s, "y") == 0 && wp != NULL &&
+	if (s != NULL && strcasecmp(s, "y") == 0 && wp != NULL &&
 	    safeterm_can_prompt(c, wp) &&
 	    options_get_number(wp->options, "safe-term"))
 		request->approved = 1;
