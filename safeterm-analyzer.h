@@ -5,7 +5,8 @@
 
 /* SafeTerm risk levels */
 enum safeterm_risk {
-    SAFETERM_SAFE,
+    SAFETERM_ERROR = -1,
+    SAFETERM_SAFE = 0,
     SAFETERM_LOW,
     SAFETERM_MEDIUM,
     SAFETERM_HIGH
@@ -14,7 +15,9 @@ enum safeterm_risk {
 /* Command analysis result */
 struct safeterm_result {
     enum safeterm_risk risk;
+    /* Static strings. Both are required for warnings. */
     const char *reason;
+    const char *impact;
 };
 
 /* Analyze a command before execution */

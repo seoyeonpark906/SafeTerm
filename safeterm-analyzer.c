@@ -1,6 +1,5 @@
 #include "safeterm-analyzer.h"
 
-#include <ctype.h>
 #include <string.h>
 
 #define MAX_INPUT 4096
@@ -8,12 +7,13 @@
 
 /* Create an analysis result */
 static struct safeterm_result
-make_result(enum safeterm_risk risk, const char *reason)
+make_result(enum safeterm_risk risk, const char *reason, const char *impact)
 {
     struct safeterm_result result;
 
     result.risk = risk;
     result.reason = reason;
+    result.impact = impact;
 
     return result;
 }
@@ -68,17 +68,12 @@ is_uncertain_path(const char *path)
     return 0;
 }
 
-/* Analyze a command without executing it */
-struct safeterm_result
-safeterm_analyze(const char *line, size_t len)
+/* Apply the existing rules to one nonempty group of words. */
+static struct safeterm_result
+analyze_words(char **args, size_t argc)
 {
-    char buffer[MAX_INPUT + 1];
-    char *args[MAX_ARGS];
-    char *p;
-
     const char *cmd;
 
-    size_t argc = 0;
     size_t i;
     size_t start = 0;
 
@@ -90,68 +85,6 @@ safeterm_analyze(const char *line, size_t len)
     int wide_permission = 0;
     int end_options = 0;
 
-    if (line == NULL || len == 0)
-        return make_result(SAFETERM_SAFE, NULL);
-
-    if (len > MAX_INPUT)
-        return make_result(SAFETERM_HIGH,
-            "Command exceeds analysis limit");
-
-    if (memchr(line, '\0', len) != NULL)
-        return make_result(SAFETERM_HIGH,
-            "Invalid command input");
-
-    memcpy(buffer, line, len);
-    buffer[len] = '\0';
-
-    /* Preserve existing warning UI test commands */
-    if (strcmp(buffer, "echo SAFETERM_TEST_SAFE") == 0)
-        return make_result(SAFETERM_SAFE, NULL);
-
-    if (strcmp(buffer, "echo SAFETERM_TEST_LOW") == 0)
-        return make_result(SAFETERM_LOW, "Test caution");
-
-    if (strcmp(buffer, "echo SAFETERM_TEST_MEDIUM") == 0 ||
-        strcmp(buffer, "echo SAFETERM_TEST_RISK") == 0)
-        return make_result(SAFETERM_MEDIUM,
-            "Test input requires approval");
-
-    if (strcmp(buffer, "echo SAFETERM_TEST_HIGH") == 0)
-        return make_result(SAFETERM_HIGH,
-            "High-impact test input");
-
-    /* Complex shell syntax requires manual review */
-    if (strpbrk(buffer, ";|&<>`$\\\"'()*?[]{}~!#\n\r") != NULL)
-        return make_result(SAFETERM_MEDIUM,
-            "Complex shell syntax requires review");
-
-    /* Split command into tokens */
-    p = buffer;
-
-    while (*p != '\0') {
-        while (isspace((unsigned char)*p))
-            p++;
-
-        if (*p == '\0')
-            break;
-
-        if (argc >= MAX_ARGS)
-            return make_result(SAFETERM_MEDIUM,
-                "Too many command arguments");
-
-        args[argc++] = p;
-
-        while (*p != '\0' &&
-            !isspace((unsigned char)*p))
-            p++;
-
-        if (*p != '\0')
-            *p++ = '\0';
-    }
-
-    if (argc == 0)
-        return make_result(SAFETERM_SAFE, NULL);
-
     /* Detect administrator privileges */
     if (strcmp(command_name(args[0]), "sudo") == 0) {
         sudo_used = 1;
@@ -159,7 +92,8 @@ safeterm_analyze(const char *line, size_t len)
 
         if (start >= argc || args[start][0] == '-')
             return make_result(SAFETERM_MEDIUM,
-                "Administrator command requires review");
+                "Administrator command requires review",
+                "Elevated privileges may allow changes to protected resources.");
     }
 
     cmd = command_name(args[start]);
@@ -210,22 +144,27 @@ safeterm_analyze(const char *line, size_t len)
 
         if (system_path)
             return make_result(SAFETERM_HIGH,
-                "Deletion of a system path");
+                "Deletion of a system path",
+                "Removing system files may prevent services or the OS from starting.");
 
         if (sudo_used || uncertain_path)
             return make_result(SAFETERM_HIGH,
-                "Privileged or uncertain deletion");
+                "Privileged or uncertain deletion",
+                "Files outside the intended directory may be permanently lost.");
 
         if (recursive && force)
             return make_result(SAFETERM_MEDIUM,
-                "Recursive and forced deletion");
+                "Recursive and forced deletion",
+                "Entire directory trees may be removed without confirmation.");
 
         if (recursive || force)
             return make_result(SAFETERM_MEDIUM,
-                "Recursive or forced deletion");
+                "Recursive or forced deletion",
+                "Files may be removed without confirmation or across a directory tree.");
 
         return make_result(SAFETERM_LOW,
-            "File deletion");
+            "File deletion",
+            "Selected files may be permanently lost.");
     }
 
     /* Permission changes */
@@ -233,14 +172,17 @@ safeterm_analyze(const char *line, size_t len)
 
         if (system_path || sudo_used)
             return make_result(SAFETERM_HIGH,
-                "Critical permission change");
+                "Critical permission change",
+                "Protected files may be exposed or become inaccessible to services.");
 
         if (recursive || wide_permission || uncertain_path)
             return make_result(SAFETERM_MEDIUM,
-                "Broad permission change");
+                "Broad permission change",
+                "Multiple files may become accessible to unintended users.");
 
         return make_result(SAFETERM_LOW,
-            "File permission change");
+            "File permission change",
+            "Users may gain or lose access to the selected files.");
     }
 
     /* Ownership changes */
@@ -249,14 +191,17 @@ safeterm_analyze(const char *line, size_t len)
 
         if (system_path || sudo_used)
             return make_result(SAFETERM_HIGH,
-                "Critical ownership change");
+                "Critical ownership change",
+                "System services may lose access to required files.");
 
         if (recursive || uncertain_path)
             return make_result(SAFETERM_MEDIUM,
-                "Broad ownership change");
+                "Broad ownership change",
+                "Access to many files may transfer to unintended users or groups.");
 
         return make_result(SAFETERM_LOW,
-            "File ownership change");
+            "File ownership change",
+            "Changing ownership may grant or revoke file access.");
     }
 
     /* Disk and filesystem operations */
@@ -266,7 +211,8 @@ safeterm_analyze(const char *line, size_t len)
         strcmp(cmd, "fdisk") == 0 ||
         strcmp(cmd, "wipefs") == 0)
         return make_result(SAFETERM_HIGH,
-            "Disk or filesystem operation");
+            "Disk or filesystem operation",
+            "Disk contents or filesystem metadata may be overwritten.");
 
     /* System power operations */
     if (strcmp(cmd, "shutdown") == 0 ||
@@ -274,7 +220,8 @@ safeterm_analyze(const char *line, size_t len)
         strcmp(cmd, "poweroff") == 0 ||
         strcmp(cmd, "halt") == 0)
         return make_result(SAFETERM_HIGH,
-            "System power operation");
+            "System power operation",
+            "Running tasks may stop and unsaved work may be lost.");
 
     /* File movement and overwriting */
     if (strcmp(cmd, "mv") == 0 ||
@@ -282,19 +229,23 @@ safeterm_analyze(const char *line, size_t len)
 
         if (system_path || sudo_used)
             return make_result(SAFETERM_HIGH,
-                "Modification of a critical path");
+                "Modification of a critical path",
+                "Protected files may be replaced or moved, disrupting services.");
 
         if (force || recursive || uncertain_path)
             return make_result(SAFETERM_MEDIUM,
-                "Potential overwrite or bulk operation");
+                "Potential overwrite or bulk operation",
+                "Existing files or directory trees may be overwritten.");
 
         return make_result(SAFETERM_LOW,
-            "File movement or copying");
+            "File movement or copying",
+            "Destination files may be replaced or source paths may change.");
     }
 
     if (sudo_used)
         return make_result(SAFETERM_MEDIUM,
-            "Administrator privileges requested");
+            "Administrator privileges requested",
+            "Protected data or system settings may be changed.");
 
     /* Common commands with low expected impact */
     if (strcmp(cmd, "ls") == 0 ||
@@ -307,9 +258,108 @@ safeterm_analyze(const char *line, size_t len)
         strcmp(cmd, "clear") == 0 ||
         strcmp(cmd, "true") == 0 ||
         strcmp(cmd, "false") == 0)
-        return make_result(SAFETERM_SAFE, NULL);
+        return make_result(SAFETERM_SAFE, NULL, NULL);
 
     /* Unknown commands are not assumed to be safe */
     return make_result(SAFETERM_MEDIUM,
-        "Unrecognized command requires review");
+        "Unrecognized command requires review",
+        "The effects of this command cannot be determined.");
+}
+
+/* Analyze a command without executing it */
+struct safeterm_result
+safeterm_analyze(const char *line, size_t len)
+{
+    char buffer[MAX_INPUT + 1];
+    char *args[MAX_ARGS];
+    char *p, *out;
+    size_t argc = 0, total = 0;
+    int complex = 0, in_word = 0;
+    char quote = 0, ch;
+    struct safeterm_result result = make_result(SAFETERM_SAFE, NULL, NULL);
+    struct safeterm_result part;
+
+    if (line == NULL || len == 0)
+        return make_result(SAFETERM_ERROR, "Empty command", NULL);
+
+    if (len > MAX_INPUT)
+        return make_result(SAFETERM_ERROR,
+            "Command exceeds analysis limit", NULL);
+
+    if (memchr(line, '\0', len) != NULL || memchr(line, '\n', len) != NULL ||
+        memchr(line, '\r', len) != NULL)
+        return make_result(SAFETERM_ERROR,
+            "Invalid command input", NULL);
+
+    memcpy(buffer, line, len);
+    buffer[len] = '\0';
+
+    /*
+     * Unquote literal words in place. Keep unsupported syntax at least
+     * MEDIUM, but still look for HIGH in visible command segments.
+     */
+    p = out = buffer;
+    for (;;) {
+        ch = *p++;
+        if (ch == '\0' && quote != 0)
+            return make_result(SAFETERM_ERROR, "Unclosed quote", NULL);
+
+        if (ch == '\0' || (!quote && (ch == ' ' || ch == '\t' ||
+            strchr(";|&()<>", ch) != NULL))) {
+            if (in_word) {
+                *out++ = '\0';
+                in_word = 0;
+            }
+            if (ch == ' ' || ch == '\t')
+                continue;
+            if (ch != '\0')
+                complex = 1;
+            if (ch == '<' || ch == '>')
+                continue;
+            if (argc != 0) {
+                if (*args[0] == '\0')
+                    return make_result(SAFETERM_ERROR, "Empty command name", NULL);
+                part = analyze_words(args, argc);
+                if (part.risk == SAFETERM_ERROR)
+                    return part;
+                if (part.risk > result.risk)
+                    result = part;
+                argc = 0;
+            }
+            if (ch == '\0')
+                break;
+            continue;
+        }
+
+        if (!in_word) {
+            if (++total > MAX_ARGS)
+                return make_result(SAFETERM_ERROR, "Too many command arguments", NULL);
+            args[argc++] = out;
+            in_word = 1;
+        }
+        if (ch == quote) {
+            quote = 0;
+            continue;
+        }
+        if (!quote && (ch == '\'' || ch == '"')) {
+            quote = ch;
+            continue;
+        }
+        if (quote != '\'' && ch == '\\') {
+            if (*p == '\0')
+                return make_result(SAFETERM_ERROR, "Incomplete escape", NULL);
+            complex = 1;
+            ch = *p++;
+        } else if ((!quote && strchr("*?[]{}~#", ch) != NULL) ||
+            (quote != '\'' && strchr("$`!", ch) != NULL))
+            complex = 1;
+        *out++ = ch;
+    }
+    if (total == 0)
+        return make_result(SAFETERM_ERROR, "Empty command", NULL);
+    if (complex && result.risk != SAFETERM_HIGH)
+        return make_result(SAFETERM_MEDIUM,
+            "Complex shell syntax requires review",
+            "Shell expansion or additional commands may affect unintended targets.");
+    return result;
 }
