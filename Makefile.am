@@ -218,6 +218,8 @@ dist_tmux_SOURCES = \
 	tmux-protocol.h \
 	tmux.c \
 	tmux-image.h \
+	safeterm-analyzer.c \
+	safeterm-analyzer.h \
 	tmux.h \
 	tty-acs.c \
 	tty-draw.c \
